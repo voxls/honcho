@@ -797,6 +797,13 @@ class DBSettings(HonchoSettings):
     # deriver backs off and retries on a later poll).
     CONNECT_TIMEOUT_SECONDS: Annotated[int, Field(default=2, gt=0, le=60)] = 2
 
+    # Time budget (milliseconds) for each message search and grep; 0 disables it.
+    # It covers the whole search, and a lower server statement_timeout is kept.
+    # A search that runs out fails with a 504 instead of running to completion.
+    SEARCH_STATEMENT_TIMEOUT_MS: Annotated[
+        int, Field(default=60_000, ge=0, le=3_600_000)
+    ] = 60_000
+
     # Seconds a migrator waits for another migrator's advisory lock before failing
     MIGRATION_LOCK_WAIT_SECONDS: Annotated[int, Field(default=300, gt=0, le=3600)] = 300
 
@@ -1559,11 +1566,14 @@ class DreamSettings(HonchoSettings):
         None
     )
     # Representation History: each dream's created and removed conclusions and
-    # peer-card changes, readable through the dreams API. Past the retention
-    # window the reconciler prunes a run to the created conclusions that still
+    # peer-card changes, readable through the dreams API. Kept until deleted
+    # with their session, workspace or conclusion. With a retention window set,
+    # the reconciler prunes a run past it to the created conclusions that still
     # exist, and deletes it once none do.
     HISTORY_ENABLED: bool = True
-    HISTORY_RETENTION_DAYS: Annotated[int, Field(default=30, ge=1, le=3650)] = 30
+    HISTORY_RETENTION_DAYS: Annotated[
+        int | None, Field(default=None, ge=1, le=3650)
+    ] = None
 
     @staticmethod
     def _DEDUCTION_MODEL_CONFIG_DEFAULT() -> ConfiguredModelSettings:
