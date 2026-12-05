@@ -34,15 +34,23 @@ from .api_types import (
     ConclusionResponse,
     DreamRunDetailResponse,
     DreamRunResponse,
+    ExperimentalFeature,
+    IngestDecision,
     IngestDeriveResponse,
     IngestLinkResponse,
+    IngestSuggestion,
+    IngestSuggestionAccepted,
+    IngestSuggestionUndone,
     IngestPerson,
     IngestRecord,
+    IngestRecordDelete,
     IngestRecordResult,
     IngestResetResponse,
     IngestResponse,
     IngestSession,
     IngestStatusResponse,
+    IngestSyncSource,
+    IngestSyncState,
     IngestUnlinkResponse,
     MessageCreateParams,
     MessageResponse,
@@ -70,10 +78,11 @@ from .conclusions import (
     _require_view,
 )
 from .http import routes
+from .http.exceptions import NotFoundError
 from .ingest import ingest_batches, offset_results
 from .message import Message
 from .mixins import AsyncMetadataConfigMixin
-from .pagination import AsyncPage
+from .pagination import AsyncPage, cursor_query
 from .session_context import SessionContext, SessionSummaries, Summary
 from .types import AsyncDialecticStreamResponse, ChatResponse
 from .utils import (
@@ -289,9 +298,18 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 body={"filters": filters} if filters else None,
                 query=next_query,
             )
-            return AsyncPage(next_data, PeerResponse, transform, fetch_next)
+            return AsyncPage(
+                next_data, PeerResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(data, PeerResponse, transform, fetch_next)
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.post(
+                routes.peers_list(self._honcho.workspace_id),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query, cursor),
+            )
+
+        return AsyncPage(data, PeerResponse, transform, fetch_next, fetch_cursor)
 
     async def session(
         self,
@@ -421,9 +439,18 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 body=body or None,
                 query=next_query,
             )
-            return AsyncPage(next_data, SessionResponse, transform, fetch_next)
+            return AsyncPage(
+                next_data, SessionResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(data, SessionResponse, transform, fetch_next)
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.post(
+                routes.sessions_list(self._honcho.workspace_id),
+                body=body or None,
+                query=cursor_query(query, cursor),
+            )
+
+        return AsyncPage(data, SessionResponse, transform, fetch_next, fetch_cursor)
 
     async def scope(
         self,
@@ -522,17 +549,27 @@ class HonchoAio(AsyncMetadataConfigMixin):
         """
         await self._honcho._ensure_workspace_async()
 
-        async def fetch(next_page: int) -> dict[str, Any]:
-            """Fetch one page of scopes with the caller's filters and options."""
+        def query_for(next_page: int) -> dict[str, Any]:
             query: dict[str, Any] = {"page": next_page, "size": size}
             if reverse:
                 query["reverse"] = "true"
             if include_session_count:
                 query["include_session_count"] = "true"
+            return query
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            """Fetch one page of scopes with the caller's filters and options."""
             return await self._honcho._async_http_client.post(
                 routes.scopes_list(self._honcho.workspace_id),
                 body={"filters": filters} if filters else None,
-                query=query,
+                query=query_for(next_page),
+            )
+
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.post(
+                routes.scopes_list(self._honcho.workspace_id),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query_for(page), cursor),
             )
 
         def transform(scope: ScopeResponse) -> Scope:
@@ -547,10 +584,16 @@ class HonchoAio(AsyncMetadataConfigMixin):
 
         async def fetch_next(next_page: int) -> AsyncPage[ScopeResponse, Scope]:
             return AsyncPage(
-                await fetch(next_page), ScopeResponse, transform, fetch_next
+                await fetch(next_page),
+                ScopeResponse,
+                transform,
+                fetch_next,
+                fetch_cursor,
             )
 
-        return AsyncPage(await fetch(page), ScopeResponse, transform, fetch_next)
+        return AsyncPage(
+            await fetch(page), ScopeResponse, transform, fetch_next, fetch_cursor
+        )
 
     async def workspaces(
         self,
@@ -585,9 +628,18 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 body={"filters": filters} if filters else None,
                 query=next_query,
             )
-            return AsyncPage(next_data, WorkspaceResponse, transform, fetch_next)
+            return AsyncPage(
+                next_data, WorkspaceResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(data, WorkspaceResponse, transform, fetch_next)
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.post(
+                routes.workspaces_list(),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query, cursor),
+            )
+
+        return AsyncPage(data, WorkspaceResponse, transform, fetch_next, fetch_cursor)
 
     async def delete_workspace(self, workspace_id: str) -> None:
         """Delete a workspace asynchronously."""
@@ -713,6 +765,11 @@ class HonchoAio(AsyncMetadataConfigMixin):
             for item in data
         ]
 
+    async def experimental_features(self) -> list[ExperimentalFeature]:
+        """List the server's experimental features and which are on, asynchronously."""
+        data = await self._honcho._async_http_client.get(routes.experimental())
+        return [ExperimentalFeature.model_validate(f) for f in data]
+
     async def queue_status(
         self,
         observer: str | PeerBase | None = None,
@@ -741,9 +798,9 @@ class HonchoAio(AsyncMetadataConfigMixin):
 
     async def ingest(
         self,
-        records: Iterable[IngestRecord | Mapping[str, Any]],
+        records: Iterable[IngestRecord | IngestRecordDelete | Mapping[str, Any]],
         *,
-        derive: Literal["now", "later"] = "now",
+        derive: Literal["now", "later", "auto"] = "now",
     ) -> IngestResponse:
         """Ingest source records into this auto workspace asynchronously.
 
@@ -842,6 +899,83 @@ class HonchoAio(AsyncMetadataConfigMixin):
             )
         )
 
+    async def ingest_sync_states(self) -> list[IngestSyncSource]:
+        """
+        The sources connectors follow, asynchronously. See `Honcho.ingest_sync_states`.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        data = await self._honcho._async_http_client.get(
+            routes.workspace_ingest_sync(self._honcho.workspace_id)
+        )
+        return [IngestSyncSource.model_validate(item) for item in data]
+
+    async def ingest_sync_state(
+        self, source: str, source_instance: str
+    ) -> IngestSyncState | None:
+        """
+        Where the connector following a source has got to; None to start afresh.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        try:
+            data = await self._honcho._async_http_client.get(
+                routes.workspace_ingest_sync(
+                    self._honcho.workspace_id, source, source_instance
+                )
+            )
+        except NotFoundError:
+            return None
+        return IngestSyncState.model_validate(data)
+
+    async def ingest_save_sync_state(
+        self,
+        source: str,
+        source_instance: str,
+        position: dict[str, Any],
+        *,
+        revision: str | None = None,
+        last_record_at: datetime | None = None,
+        error: str | None = None,
+    ) -> IngestSyncState:
+        """
+        Save where the connector following a source has got to.
+
+        Experimental: ingest may change or stop working without notice.
+
+        With ``revision`` (the one read), the save is refused with
+        ``ConflictError`` if another runner saved since or a reset forgot the
+        state. The result has the new revision.
+        """
+        body: dict[str, Any] = {"position": position, "error": error}
+        if revision is not None:
+            body["revision"] = revision
+        if last_record_at is not None:
+            body["last_record_at"] = last_record_at.isoformat()
+        return IngestSyncState.model_validate(
+            await self._honcho._async_http_client.put(
+                routes.workspace_ingest_sync(
+                    self._honcho.workspace_id, source, source_instance
+                ),
+                body=body,
+            )
+        )
+
+    async def ingest_forget_sync_state(self, source: str, source_instance: str) -> bool:
+        """
+        Forget a source's sync state, so its connector reads it from the start.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Returns whether there was one.
+        """
+        data = await self._honcho._async_http_client.delete(
+            routes.workspace_ingest_sync(
+                self._honcho.workspace_id, source, source_instance
+            )
+        )
+        return bool(data.get("forgotten"))
+
     async def ingest_people(
         self, *, page: int = 1, size: int = 50
     ) -> AsyncPage[IngestPerson, IngestPerson]:
@@ -858,10 +992,152 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 query={"page": next_page, "size": size},
             )
 
-        async def fetch_next(next_page: int) -> AsyncPage[IngestPerson, IngestPerson]:
-            return AsyncPage(await fetch(next_page), IngestPerson, None, fetch_next)
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.get(
+                routes.workspace_ingest_people(self._honcho.workspace_id),
+                query={"cursor": cursor, "size": size},
+            )
 
-        return AsyncPage(await fetch(page), IngestPerson, None, fetch_next)
+        async def fetch_next(next_page: int) -> AsyncPage[IngestPerson, IngestPerson]:
+            return AsyncPage(
+                await fetch(next_page), IngestPerson, None, fetch_next, fetch_cursor
+            )
+
+        return AsyncPage(
+            await fetch(page), IngestPerson, None, fetch_next, fetch_cursor
+        )
+
+    async def ingest_refresh_suggestions(self) -> bool:
+        """Queue a refresh of the suggested links, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_refresh_suggestions`.
+        """
+        response = await self._honcho._async_http_client.post(
+            routes.workspace_ingest_suggestions_refresh(self._honcho.workspace_id)
+        )
+        return bool(response.get("queued"))
+
+    async def ingest_suggestions(
+        self,
+        *,
+        status: Literal["open", "applied", "accepted", "dismissed"] | None = "open",
+        confidence: Literal["high", "low"] | None = None,
+        stage: Literal["rules", "model"] | None = None,
+        kind: Literal["same_person", "bot", "noisy_session"] | None = None,
+        page: int = 1,
+        size: int = 50,
+    ) -> AsyncPage[IngestSuggestion, IngestSuggestion]:
+        """What the organizer noticed about the imports, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_suggestions`.
+        """
+        query: dict[str, Any] = {"page": page, "size": size, "status": status or "all"}
+        if confidence is not None:
+            query["confidence"] = confidence
+        if stage is not None:
+            query["stage"] = stage
+        if kind is not None:
+            query["kind"] = kind
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            return await self._honcho._async_http_client.get(
+                routes.workspace_ingest_suggestions(self._honcho.workspace_id),
+                query={**query, "page": next_page},
+            )
+
+        async def fetch_next(
+            next_page: int,
+        ) -> AsyncPage[IngestSuggestion, IngestSuggestion]:
+            return AsyncPage(await fetch(next_page), IngestSuggestion, None, fetch_next)
+
+        return AsyncPage(await fetch(page), IngestSuggestion, None, fetch_next)
+
+    async def ingest_accept_suggestion(
+        self, suggestion_id: str, *, keep: str | PeerBase | None = None
+    ) -> IngestSuggestionAccepted:
+        """Accept a suggestion, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_accept_suggestion`.
+        """
+        body: dict[str, Any] = {}
+        if keep is not None:
+            body["keep"] = resolve_id(keep)
+        return IngestSuggestionAccepted.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_suggestion(
+                    self._honcho.workspace_id, suggestion_id, "accept"
+                ),
+                body=body,
+            )
+        )
+
+    async def ingest_dismiss_suggestion(self, suggestion_id: str) -> IngestSuggestion:
+        """Dismiss a suggestion, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_dismiss_suggestion`.
+        """
+        return IngestSuggestion.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_suggestion(
+                    self._honcho.workspace_id, suggestion_id, "dismiss"
+                )
+            )
+        )
+
+    async def ingest_undo_suggestion(
+        self, suggestion_id: str
+    ) -> IngestSuggestionUndone:
+        """Take back the link a suggestion made, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_undo_suggestion`.
+        """
+        return IngestSuggestionUndone.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_suggestion(
+                    self._honcho.workspace_id, suggestion_id, "undo"
+                )
+            )
+        )
+
+    async def ingest_decisions(
+        self,
+        *,
+        peer: str | PeerBase | None = None,
+        page: int = 1,
+        size: int = 50,
+    ) -> AsyncPage[IngestDecision, IngestDecision]:
+        """The workspace's decision log, newest first, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_decisions`.
+        """
+        query: dict[str, Any] = {"page": page, "size": size}
+        if peer is not None:
+            query["peer_id"] = resolve_id(peer)
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            return await self._honcho._async_http_client.get(
+                routes.workspace_ingest_decisions(self._honcho.workspace_id),
+                query={**query, "page": next_page},
+            )
+
+        async def fetch_next(
+            next_page: int,
+        ) -> AsyncPage[IngestDecision, IngestDecision]:
+            return AsyncPage(await fetch(next_page), IngestDecision, None, fetch_next)
+
+        return AsyncPage(await fetch(page), IngestDecision, None, fetch_next)
 
     async def ingest_sessions(
         self, *, page: int = 1, size: int = 50
@@ -879,12 +1155,22 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 query={"page": next_page, "size": size},
             )
 
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.get(
+                routes.workspace_ingest_sessions(self._honcho.workspace_id),
+                query={"cursor": cursor, "size": size},
+            )
+
         async def fetch_next(
             next_page: int,
         ) -> AsyncPage[IngestSession, IngestSession]:
-            return AsyncPage(await fetch(next_page), IngestSession, None, fetch_next)
+            return AsyncPage(
+                await fetch(next_page), IngestSession, None, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(await fetch(page), IngestSession, None, fetch_next)
+        return AsyncPage(
+            await fetch(page), IngestSession, None, fetch_next, fetch_cursor
+        )
 
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     async def dreams(
@@ -913,12 +1199,23 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 query={"page": next_page, "size": size},
             )
 
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._honcho._async_http_client.post(
+                routes.dreams_list(self._honcho.workspace_id),
+                body=body or None,
+                query={"cursor": cursor, "size": size},
+            )
+
         async def fetch_next(
             next_page: int,
         ) -> AsyncPage[DreamRunResponse, DreamRunResponse]:
-            return AsyncPage(await fetch(next_page), DreamRunResponse, None, fetch_next)
+            return AsyncPage(
+                await fetch(next_page), DreamRunResponse, None, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(await fetch(page), DreamRunResponse, None, fetch_next)
+        return AsyncPage(
+            await fetch(page), DreamRunResponse, None, fetch_next, fetch_cursor
+        )
 
     async def get_dream(self, run_id: str) -> DreamRunDetailResponse:
         """Get one dream run with every change it committed, asynchronously."""
@@ -1284,9 +1581,18 @@ class PeerAio(AsyncMetadataConfigMixin):
                 body={"filters": filters} if filters else None,
                 query=next_query,
             )
-            return AsyncPage(next_data, SessionResponse, transform, fetch_next)
+            return AsyncPage(
+                next_data, SessionResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(data, SessionResponse, transform, fetch_next)
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._peer._honcho._async_http_client.post(
+                routes.peer_sessions_list(self._peer.workspace_id, self._peer.id),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query, cursor),
+            )
+
+        return AsyncPage(data, SessionResponse, transform, fetch_next, fetch_cursor)
 
     @validate_call
     async def search(
@@ -1708,9 +2014,18 @@ class SessionAio(AsyncMetadataConfigMixin):
                 body={"filters": filters} if filters else None,
                 query=next_query,
             )
-            return AsyncPage(next_data, MessageResponse, transform, fetch_next)
+            return AsyncPage(
+                next_data, MessageResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return AsyncPage(data, MessageResponse, transform, fetch_next)
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._session._honcho._async_http_client.post(
+                routes.messages_list(self._session.workspace_id, self._session.id),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query, cursor),
+            )
+
+        return AsyncPage(data, MessageResponse, transform, fetch_next, fetch_cursor)
 
     async def delete(self) -> None:
         """Delete this session asynchronously."""
@@ -2141,9 +2456,18 @@ async def _alist_conclusions(
             body=body,
             query=next_query,
         )
-        return AsyncPage(next_data, ConclusionResponse, transform, fetch_next)
+        return AsyncPage(
+            next_data, ConclusionResponse, transform, fetch_next, fetch_cursor
+        )
 
-    return AsyncPage(data, ConclusionResponse, transform, fetch_next)
+    async def fetch_cursor(cursor: str) -> dict[str, Any]:
+        return await honcho._async_http_client.post(
+            routes.conclusions_list(honcho.workspace_id),
+            body=body,
+            query=cursor_query(query, cursor),
+        )
+
+    return AsyncPage(data, ConclusionResponse, transform, fetch_next, fetch_cursor)
 
 
 class WorkspaceConclusionsAio:
@@ -2483,13 +2807,22 @@ class ScopeAio:
         """Get the sessions that are members of this scope asynchronously."""
         await self._scope._honcho._ensure_workspace_async()
 
-        async def fetch(next_page: int) -> dict[str, Any]:
+        def query_for(next_page: int) -> dict[str, Any]:
             query: dict[str, Any] = {"page": next_page, "size": size}
             if reverse:
                 query["reverse"] = "true"
+            return query
+
+        async def fetch(next_page: int) -> dict[str, Any]:
             return await self._scope._honcho._async_http_client.post(
                 routes.scope_sessions_list(self._scope.workspace_id, self._scope.id),
-                query=query,
+                query=query_for(next_page),
+            )
+
+        async def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return await self._scope._honcho._async_http_client.post(
+                routes.scope_sessions_list(self._scope.workspace_id, self._scope.id),
+                query=cursor_query(query_for(page), cursor),
             )
 
         def transform(response: SessionResponse) -> Session:
@@ -2505,10 +2838,16 @@ class ScopeAio:
 
         async def fetch_next(next_page: int) -> AsyncPage[SessionResponse, Session]:
             return AsyncPage(
-                await fetch(next_page), SessionResponse, transform, fetch_next
+                await fetch(next_page),
+                SessionResponse,
+                transform,
+                fetch_next,
+                fetch_cursor,
             )
 
-        return AsyncPage(await fetch(page), SessionResponse, transform, fetch_next)
+        return AsyncPage(
+            await fetch(page), SessionResponse, transform, fetch_next, fetch_cursor
+        )
 
     async def status(self) -> dict[str, ScopeBackfillJob]:
         """Get the backfill/reconciliation progress for this scope asynchronously.
