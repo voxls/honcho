@@ -107,6 +107,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # :latest comes only from the raw rule below (pushes to main), never from a v* tag
+          flavor: latest=false
           tags: |
             type=ref,event=tag
             type=ref,event=branch
