@@ -4,6 +4,10 @@
   "name": "Honcho",
   "redirects": [
     {
+      "source": "/v3/guides/integrations/zo-computer",
+      "destination": "/v3/guides/overview"
+    },
+    {
       "source": "/v3/documentation/features/advanced/ingest",
       "destination": "/v3/contributing/experimental/ingest"
     },
@@ -372,7 +376,8 @@
               "v3/guides/integrations/opencode",
               "v3/guides/integrations/kilo",
               "v3/guides/integrations/cursor",
-              "v3/guides/integrations/deepseek-harness"
+              "v3/guides/integrations/deepseek-harness",
+              "v3/guides/integrations/agent-plugins"
             ]
           },
           {
@@ -390,8 +395,7 @@
             "group": "Apps & Workflows",
             "pages": [
               "v3/guides/integrations/sillytavern",
-              "v3/guides/integrations/n8n",
-              "v3/guides/integrations/zo-computer"
+              "v3/guides/integrations/n8n"
             ]
           },
           {
@@ -562,7 +566,7 @@
                   "v3/api-reference/endpoint/ingest/ingest-records",
                   "v3/api-reference/endpoint/ingest/derive",
                   "v3/api-reference/endpoint/ingest/status",
-                  "v3/api-reference/endpoint/ingest/people",
+                  "v3/api-reference/endpoint/ingest/peers",
                   "v3/api-reference/endpoint/ingest/sessions",
                   "v3/api-reference/endpoint/ingest/link",
                   "v3/api-reference/endpoint/ingest/unlink",

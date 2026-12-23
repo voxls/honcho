@@ -56,18 +56,14 @@ from .api_types import (
     EvidenceMessageRef,
     EvidenceObservation,
     EvidenceToolCall,
-    IngestContainer,
     IngestAccount,
+    IngestContainer,
     IngestDecision,
     IngestDeriveResponse,
     IngestHoldResult,
     IngestLinkResponse,
-    IngestSuggestion,
-    IngestSuggestionAccepted,
-    IngestSuggestionUndone,
-    IngestSuggestionSession,
     IngestParticipant,
-    IngestPerson,
+    IngestPeer,
     IngestRecord,
     IngestRecordCounts,
     IngestRecordDelete,
@@ -76,6 +72,10 @@ from .api_types import (
     IngestResponse,
     IngestSession,
     IngestStatusResponse,
+    IngestSuggestion,
+    IngestSuggestionAccepted,
+    IngestSuggestionSession,
+    IngestSuggestionUndone,
     IngestSyncSource,
     IngestSyncState,
     IngestUnlinkResponse,
@@ -125,7 +125,7 @@ ConclusionScopeAio = ConclusionsViewAio
 
 
 __author__ = "Plastic Labs"
-__email__ = "hello@plasticlabs.ai"
+__email__ = "support@honcho.dev"
 
 __all__ = [
     # Client
@@ -174,7 +174,7 @@ __all__ = [
     "IngestSuggestionAccepted",
     "IngestSuggestionUndone",
     "IngestSuggestionSession",
-    "IngestPerson",
+    "IngestPeer",
     "IngestRecordCounts",
     "IngestSyncSource",
     "IngestSyncState",

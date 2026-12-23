@@ -135,7 +135,7 @@ async def test_an_accepted_suggestion_links_the_accounts(
     assert body["link"]["merged"] == sorted(peers - {kept})
     assert body["link"]["moved_records"] == 1
 
-    people = client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
     alex = next(p for p in people if p["peer_id"] == kept)
     assert {a["source"] for a in alex["accounts"]} == {"discord", "github"}
 
@@ -245,7 +245,7 @@ async def test_an_account_linked_into_a_full_name_counts_as_that_name(
         assert response.status_code == 200, response.text
 
     send()
-    people = client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
     by_source = {p["accounts"][0]["source"]: p["peer_id"] for p in people}
     await _reset(client, db_session, workspace)
     # GitHub's alexdev is linked into Alex Kim by hand.
@@ -317,7 +317,7 @@ async def test_a_participant_only_account_is_matched_on_its_email(
 ) -> None:
     workspace = _workspace(client)
     records = [
-        # Meeting notes name an attendee by email; Slack has the same person.
+        # Meeting notes name an attendee by email; Slack has the same peer.
         {
             **_record(1, {"id": "notes", "name": "Notes"}, "Sync notes", "granola"),
             "participants": [
@@ -479,7 +479,7 @@ async def test_accept_keeps_a_peer_link_cant_merge_away(
     send()
     discord_peer = next(
         p["peer_id"]
-        for p in client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+        for p in client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
         if any(a["source"] == "discord" for a in p["accounts"])
     )
     await _reset(client, db_session, workspace)
@@ -528,7 +528,7 @@ async def test_accept_keeps_a_peer_holding_an_account_without_an_id(
         assert response.status_code == 200, response.text
 
     send()
-    people = client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
     by_name = {p["display_name"]: p["peer_id"] for p in people}
     await _reset(client, db_session, workspace)
     linked = client.post(
@@ -576,9 +576,35 @@ async def test_an_account_that_is_unlinkable_is_modeled_and_never_linked(
     await _refresh(client, workspace)
 
     assert _suggestions(client, workspace, status="all") == []
-    people = client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
     [person] = [p for p in people if p["display_name"] == room["name"]]
     assert person["modeled"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_files_text_is_not_its_sharers_own_words(client: TestClient) -> None:
+    # Sam shares a file someone else wrote: "I'm alexdev" in it isn't Sam's claim.
+    file = _record(1, SAM, "[attachment: intro.md]\nI'm alexdev on GitHub.")
+    file["metadata"] = {"attachment_of": "discord-0"}
+    pull = _record(3, ALEX_GITHUB, "PR: fix the onboarding link", "github")
+    workspace = _workspace(client)
+    response = client.post(
+        f"/v3/workspaces/{workspace}/ingest",
+        json={"derive": "later", "records": [file, pull]},
+    )
+    assert response.status_code == 200, response.text
+    await _refresh(client, workspace)
+    assert _suggestions(client, workspace, status="all") == []
+
+    # The same words in a message of their own are.
+    own = _record(4, SAM, "I'm alexdev on GitHub.")
+    response = client.post(
+        f"/v3/workspaces/{workspace}/ingest",
+        json={"derive": "later", "records": [own]},
+    )
+    assert response.status_code == 200, response.text
+    await _refresh(client, workspace)
+    assert len(_suggestions(client, workspace, status="all")) == 1
 
 
 @pytest.mark.asyncio
@@ -960,7 +986,7 @@ async def test_an_unflagged_bot_and_its_channel_are_suggested_and_excluded(
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["link"] is None
     assert accepted.json()["suggestion"]["excluded"] is True
-    people = client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
     [person] = [p for p in people if p["peer_id"] == bot["accounts"][0]["peer_id"]]
     assert person["modeled"] is False
 
@@ -990,7 +1016,7 @@ async def test_a_dismissed_bot_suggestion_stays_dismissed(client: TestClient) ->
     assert _suggestions(client, workspace, kind="bot") == []
     [dismissed] = _suggestions(client, workspace, kind="bot", status="dismissed")
     assert dismissed["id"] == bot["id"]
-    people = client.get(f"/v3/workspaces/{workspace}/ingest/people").json()["items"]
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
     assert all(p["modeled"] for p in people)
 
 
@@ -1051,6 +1077,78 @@ async def test_a_bot_whose_person_holds_another_account_is_not_excluded(
     [still] = _suggestions(client, workspace, kind="bot")
     assert still["status"] == "open"
     assert still["excluded"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_bot_suggestion_is_withdrawn_once_its_person_is_in_another_source(
+    client: TestClient,
+) -> None:
+    # Issues filed from one template look like a bot's posts until the account
+    # turns out to be a person who also chats.
+    workspace = _workspace(client)
+    tracker = {"id": "t1", "name": "Alex R", "handle": "alexr"}
+    filed = [
+        _record(n, tracker, f"Opened ML-{n}: [Experiment] TEST RUN {n}", "linear")
+        for n in range(1, 7)
+    ]
+    chats = [
+        _record(20 + n, ALEX, text)
+        for n, text in enumerate(["Morning!", "Lunch?", "Reviewing the parser PR"])
+    ]
+    response = client.post(
+        f"/v3/workspaces/{workspace}/ingest",
+        json={"derive": "later", "records": filed + chats},
+    )
+    assert response.status_code == 200, response.text
+    await _refresh(client, workspace)
+    [bot] = _suggestions(client, workspace, kind="bot")
+    assert [a["handle"] for a in bot["accounts"]] == ["alexr"]
+
+    people = client.get(f"/v3/workspaces/{workspace}/ingest/peers").json()["items"]
+    by_name = {p["display_name"]: p["peer_id"] for p in people}
+    linked = client.post(
+        f"/v3/workspaces/{workspace}/ingest/link",
+        json={"peers": [by_name["Alex"], by_name["Alex R"]]},
+    )
+    assert linked.status_code == 200, linked.text
+    await _refresh(client, workspace)
+
+    assert _suggestions(client, workspace, kind="bot", status="all") == []
+
+
+@pytest.mark.asyncio
+async def test_an_integration_linked_across_sources_keeps_its_bot_suggestion(
+    client: TestClient,
+) -> None:
+    workspace = _workspace(client)
+    _import_alerts(client, workspace)
+    deploys = [
+        _record(
+            n, DEPLOY_BOT, f"Deploy finished | **api-{n}** in {n} minutes", "github"
+        )
+        for n in range(30, 36)
+    ]
+    response = client.post(
+        f"/v3/workspaces/{workspace}/ingest",
+        json={"derive": "later", "records": deploys},
+    )
+    assert response.status_code == 200, response.text
+    await _refresh(client, workspace)
+    before = _suggestions(client, workspace, kind="bot")
+    assert sorted(s["accounts"][0]["source"] for s in before) == ["discord", "github"]
+    peers = [s["accounts"][0]["peer_id"] for s in before]
+    linked = client.post(
+        f"/v3/workspaces/{workspace}/ingest/link", json={"peers": peers}
+    )
+    assert linked.status_code == 200, linked.text
+
+    await _refresh(client, workspace)
+
+    # Its name says it's automated: one peer in two sources is still flagged,
+    # as the same suggestions, not removed and made again.
+    after = _suggestions(client, workspace, kind="bot")
+    assert sorted(s["id"] for s in after) == sorted(s["id"] for s in before)
+    assert all(s["evidence"][0]["signal"] == "bot_name" for s in after)
 
 
 @pytest.mark.asyncio
@@ -1258,7 +1356,7 @@ async def test_a_participant_only_pair_a_later_pass_drops_is_withdrawn(
 
 
 def _people(client: TestClient, workspace: str) -> dict[str, dict[str, Any]]:
-    response = client.get(f"/v3/workspaces/{workspace}/ingest/people")
+    response = client.get(f"/v3/workspaces/{workspace}/ingest/peers")
     assert response.status_code == 200, response.text
     return {p["display_name"]: p for p in response.json()["items"]}
 
@@ -1600,7 +1698,7 @@ async def test_an_applied_link_whose_accounts_start_talking_is_dropped(
     _ingest(client, workspace, reply)
     await _refresh(client, workspace)
 
-    [dropped] = _suggestions(client, workspace, kind="same_person")
+    [dropped] = _suggestions(client, workspace, kind="same_peer")
     assert dropped["id"] == applied["id"]
     assert (dropped["status"], dropped["confidence"]) == ("open", "low")
     assert dropped["evidence"][-1]["detail"] == "the two accounts talk to each other"
@@ -1619,7 +1717,7 @@ async def test_an_applied_link_whose_accounts_start_talking_is_dropped(
     # It stays a suggestion for a person: later refreshes neither apply it
     # again nor log it again.
     await _refresh(client, workspace)
-    [again] = _suggestions(client, workspace, kind="same_person")
+    [again] = _suggestions(client, workspace, kind="same_peer")
     assert (again["status"], again["confidence"]) == ("open", "low")
     assert len(_decisions(client, workspace)) == 2
 
@@ -1860,7 +1958,7 @@ async def test_an_applied_link_a_later_link_built_on_is_left_for_a_person(
     # Once Casey is unlinked, nothing stands on it: the next refresh drops it.
     assert _unlink(client, workspace, kept, "discord", "u9").status_code == 200
     await _refresh(client, workspace)
-    [dropped] = _suggestions(client, workspace, kind="same_person")
+    [dropped] = _suggestions(client, workspace, kind="same_peer")
     assert (dropped["id"], dropped["status"]) == (applied["id"], "open")
 
 
@@ -1974,3 +2072,40 @@ async def test_a_drop_refused_for_a_link_dropped_later_in_the_round_is_retried(
 
     assert dropped == 2
     assert calls == ["older", "newer", "older"]
+
+
+@pytest.mark.asyncio
+async def test_a_pair_already_on_one_peer_needs_no_review(
+    client: TestClient,
+) -> None:
+    workspace = _workspace(client)
+    _import(client, workspace)
+    await _refresh(client, workspace)
+    [high] = _suggestions(client, workspace, confidence="high")
+    status_url = f"/v3/workspaces/{workspace}/ingest/status"
+    assert client.get(status_url).json()["suggestions"]["rules"]["high"] == 1
+    alex, alexdev = (a["peer_id"] for a in high["accounts"])
+
+    # Linked some other way (here by hand), the pair is already one peer.
+    linked = client.post(
+        f"/v3/workspaces/{workspace}/ingest/link", json={"peers": [alex, alexdev]}
+    )
+    assert linked.status_code == 200, linked.text
+    kept = linked.json()["peer_id"]
+
+    assert client.get(status_url).json()["suggestions"]["rules"]["high"] == 0
+    assert _suggestions(client, workspace, confidence="high") == []
+    [shown] = _suggestions(client, workspace, confidence="high", include_linked="true")
+    assert (shown["id"], shown["status"], shown["linked"]) == (
+        high["id"],
+        "open",
+        True,
+    )
+
+    # Split again, it's a question again.
+    moved = next(a for a in high["accounts"] if a["peer_id"] != kept)
+    unlinked = _unlink(client, workspace, kept, moved["source"], moved["id"])
+    assert unlinked.status_code == 200, unlinked.text
+    assert client.get(status_url).json()["suggestions"]["rules"]["high"] == 1
+    [again] = _suggestions(client, workspace, confidence="high")
+    assert (again["id"], again["linked"]) == (high["id"], False)

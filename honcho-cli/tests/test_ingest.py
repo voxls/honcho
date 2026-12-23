@@ -22,7 +22,7 @@ from honcho.api_types import (
     IngestEstimateTotal,
     IngestEstimateTotalPace,
     IngestEstimateTotals,
-    IngestPerson,
+    IngestPeer,
     IngestRecordCounts,
     IngestRecordResult,
     IngestResponse,
@@ -257,10 +257,8 @@ def test_an_unknown_derive_mode_is_refused(cfg, runner, tmp_path):
 # --- status and exclusions ------------------------------------------------------
 
 
-def _person(
-    peer_id: str, name: str, messages: int, modeled: bool = True
-) -> IngestPerson:
-    return IngestPerson(
+def _person(peer_id: str, name: str, messages: int, modeled: bool = True) -> IngestPeer:
+    return IngestPeer(
         peer_id=peer_id,
         display_name=name,
         accounts=[
@@ -300,8 +298,8 @@ SESSIONS = [
 STATUS = IngestStatusResponse(
     records=IngestRecordCounts(deferred=58, pending=0, queued=0),
     deferred_tokens=1234,
-    people=4,
-    people_not_modeled=0,
+    peers=4,
+    peers_not_modeled=0,
     sessions=2,
     sessions_not_modeled=0,
 )
@@ -310,7 +308,7 @@ STATUS = IngestStatusResponse(
 def _review_client(**extra) -> MagicMock:
     methods = {
         "ingest_status": MagicMock(return_value=STATUS),
-        "ingest_people": MagicMock(return_value=iter(PEOPLE)),
+        "ingest_peers": MagicMock(return_value=iter(PEOPLE)),
         "ingest_sessions": MagicMock(return_value=iter(SESSIONS)),
         "ingest_estimate": MagicMock(return_value=ESTIMATE),
     }
@@ -330,7 +328,7 @@ def test_status_lists_people_and_sessions(cfg, runner):
     assert result.exit_code == 0, result.stderr
     out = json.loads(result.stdout)
     assert out["status"]["records"]["deferred"] == 58
-    assert [p["peer_id"] for p in out["people"]] == [
+    assert [p["peer_id"] for p in out["peers"]] == [
         "jess-1",
         "alex-1",
         "alex-2",
@@ -412,7 +410,7 @@ def test_an_unknown_person_is_never_created(cfg, runner):
     )
 
     assert result.exit_code == 1
-    assert json.loads(result.stderr)["error"]["code"] == "PERSON_NOT_FOUND"
+    assert json.loads(result.stderr)["error"]["code"] == "PEER_NOT_FOUND"
     peer_cls.assert_not_called()
 
 
@@ -500,9 +498,7 @@ def test_numbers_from_another_credential_are_not_used(cfg, runner):
 
 
 def test_exclusions_need_an_auto_workspace(cfg, runner):
-    client = _client(
-        ingest_people=MagicMock(side_effect=_api_error(ConflictError, 409))
-    )
+    client = _client(ingest_peers=MagicMock(side_effect=_api_error(ConflictError, 409)))
     result = _exclude(runner, ["peer", "exclude", "Jessica"], client)
 
     assert result.exit_code == 1
@@ -565,6 +561,160 @@ def test_derive_watch_follows_the_queue_until_it_is_empty(cfg, runner):
     assert result.exit_code == 0, result.stderr
     assert json.loads(result.stdout) == {"released": 58, "finished": True}
     assert client.queue_status.call_count == 4
+
+
+def _queue_left(n: int) -> QueueStatusResponse:
+    return QueueStatusResponse(
+        total_work_units=10,
+        completed_work_units=10 - n,
+        in_progress_work_units=n,
+        pending_work_units=0,
+    )
+
+
+def _records(**counts: int) -> IngestRecordCounts:
+    """Record counts as a server that reports derived and failed sends them."""
+    return IngestRecordCounts.model_validate(
+        {"deferred": 0, "pending": 0, "queued": 0, "derived": 0, "failed": 0, **counts}
+    )
+
+
+def test_derive_watch_follows_the_records_until_derived(cfg, runner, monkeypatch):
+    monkeypatch.setattr("honcho_cli.output.is_tty", lambda: True)
+    steps = [
+        _records(pending=5, queued=53),
+        _records(queued=10, derived=48),
+        _records(derived=56, failed=2),
+        _records(derived=56, failed=2),
+    ]
+    client = _client(
+        ingest_derive=MagicMock(
+            return_value=IngestDeriveResponse(pending=58, remaining=0)
+        ),
+        ingest_estimate=MagicMock(return_value=ESTIMATE),
+        ingest_status=MagicMock(
+            side_effect=[STATUS.model_copy(update={"records": r}) for r in steps]
+        ),
+        # The receipts settled with one queue item still running: not done yet.
+        queue_status=MagicMock(side_effect=[_queue_left(1), _queue_left(0)]),
+    )
+    with (
+        patch(
+            "honcho_cli.commands.ingest.get_client", return_value=(client, _config())
+        ),
+        patch("honcho_cli.commands.ingest.time.sleep"),
+    ):
+        result = runner.invoke(
+            app, ["ingest", "derive", "--watch", "-w", "ws1", "--yes"]
+        )
+
+    assert result.exit_code == 0, result.stderr
+    # Progress is this import's own records; the queue only confirms the end.
+    assert client.queue_status.call_count == 2
+    assert "48 derived · 10 to go" in result.stderr
+    out = " ".join(result.stdout.split())
+    assert "Derivation finished: 56 records derived, 2 failed." in out
+
+
+def _stalled_watch(runner, queue: QueueStatusResponse):
+    """Watch a workspace whose records stay queued, then let the queue empty."""
+    stuck = STATUS.model_copy(update={"records": _records(queued=3, derived=2)})
+    done = STATUS.model_copy(update={"records": _records(derived=5)})
+    client = _client(
+        ingest_derive=MagicMock(
+            return_value=IngestDeriveResponse(pending=5, remaining=0)
+        ),
+        ingest_estimate=MagicMock(return_value=ESTIMATE),
+        ingest_status=MagicMock(side_effect=[stuck, stuck, done]),
+        queue_status=MagicMock(side_effect=[queue, _queue_left(0)]),
+    )
+    clock = iter(range(0, 1000, 100))
+    with (
+        patch(
+            "honcho_cli.commands.ingest.get_client", return_value=(client, _config())
+        ),
+        patch("honcho_cli.commands.ingest.time.sleep"),
+        patch("honcho_cli.commands.ingest.time.monotonic", lambda: next(clock)),
+    ):
+        return runner.invoke(app, ["ingest", "derive", "--watch", "-w", "ws1", "--yes"])
+
+
+def test_derive_watch_says_still_running_when_units_are_in_progress(
+    cfg, runner, monkeypatch
+):
+    monkeypatch.setattr("honcho_cli.output.is_tty", lambda: True)
+
+    result = _stalled_watch(runner, _queue_left(2))
+
+    assert result.exit_code == 0, result.stderr
+    err = " ".join(result.stderr.split())
+    assert "still running" in err
+    assert "waiting to batch" not in err
+
+
+def test_derive_watch_says_waiting_to_batch_when_nothing_is_running(
+    cfg, runner, monkeypatch
+):
+    monkeypatch.setattr("honcho_cli.output.is_tty", lambda: True)
+    idle = QueueStatusResponse(
+        total_work_units=10,
+        completed_work_units=9,
+        in_progress_work_units=0,
+        pending_work_units=1,
+    )
+
+    result = _stalled_watch(runner, idle)
+
+    assert result.exit_code == 0, result.stderr
+    err = " ".join(result.stderr.split())
+    assert "waiting to batch" in err
+    assert "still running" not in err
+
+
+def test_derive_watch_separates_queue_wait_from_record_counts(cfg, runner, monkeypatch):
+    monkeypatch.setattr("honcho_cli.output.is_tty", lambda: True)
+    steps = [_records(derived=48), _records(derived=48), _records(derived=48)]
+    client = _client(
+        ingest_derive=MagicMock(
+            return_value=IngestDeriveResponse(pending=48, remaining=0)
+        ),
+        ingest_estimate=MagicMock(return_value=ESTIMATE),
+        ingest_status=MagicMock(
+            side_effect=[STATUS.model_copy(update={"records": r}) for r in steps]
+        ),
+        queue_status=MagicMock(side_effect=[_queue_left(7), _queue_left(0)]),
+    )
+    with (
+        patch(
+            "honcho_cli.commands.ingest.get_client", return_value=(client, _config())
+        ),
+        patch("honcho_cli.commands.ingest.time.sleep"),
+    ):
+        result = runner.invoke(
+            app, ["ingest", "derive", "--watch", "-w", "ws1", "--yes"]
+        )
+
+    assert result.exit_code == 0, result.stderr
+    err = " ".join(result.stderr.split())
+    assert "48 derived · all records settled, waiting on 7 queue work units" in err
+    assert "7 to go" not in err
+
+
+def test_status_shows_derived_and_failed_records(cfg, runner, monkeypatch):
+    monkeypatch.setattr("honcho_cli.output.is_tty", lambda: True)
+    client = _review_client(
+        ingest_status=MagicMock(
+            return_value=STATUS.model_copy(
+                update={"records": _records(queued=3, derived=50, failed=5)}
+            )
+        )
+    )
+
+    result = _status(runner, client)
+
+    assert result.exit_code == 0, result.stderr
+    line = " ".join(result.stdout.split())
+    assert "3 queued · 50 derived · 5 failed" in line
 
 
 AS_OF = datetime.datetime(2026, 12, 9, 12, tzinfo=datetime.UTC)
@@ -1043,7 +1193,7 @@ def test_unlink_finds_the_account_by_name_or_source_and_id(cfg, runner):
             )
         )
         client = _client(
-            ingest_people=MagicMock(return_value=iter([linked])), ingest_unlink=unlink
+            ingest_peers=MagicMock(return_value=iter([linked])), ingest_unlink=unlink
         )
         with patch(
             "honcho_cli.commands.ingest.get_client", return_value=(client, _config())
@@ -1059,7 +1209,7 @@ def test_unlink_finds_the_account_by_name_or_source_and_id(cfg, runner):
 
 
 def test_unlink_of_an_unknown_account_lists_the_persons_accounts(cfg, runner):
-    client = _client(ingest_people=MagicMock(return_value=iter(PEOPLE)))
+    client = _client(ingest_peers=MagicMock(return_value=iter(PEOPLE)))
     with patch(
         "honcho_cli.commands.ingest.get_client", return_value=(client, _config())
     ):
@@ -1103,7 +1253,7 @@ def test_unlink_reads_an_account_id_that_contains_a_colon(cfg, runner):
             return_value=IngestUnlinkResponse(peer_id="x-1", account=account)
         )
         client = _client(
-            ingest_people=MagicMock(return_value=iter([person])), ingest_unlink=unlink
+            ingest_peers=MagicMock(return_value=iter([person])), ingest_unlink=unlink
         )
         with patch(
             "honcho_cli.commands.ingest.get_client", return_value=(client, _config())
@@ -1639,7 +1789,7 @@ def test_a_sources_help_needs_no_opt_in(cfg, runner, monkeypatch):
 def _suggestion(n: int, confidence: str = "high", **changes) -> IngestSuggestion:
     data = {
         "id": f"sg{n}",
-        "kind": "same_person",
+        "kind": "same_peer",
         "confidence": confidence,
         "score": 3.0 - n,
         "status": "open",
@@ -1977,10 +2127,10 @@ def test_suggestions_show_bots_and_noisy_sessions_and_filter_by_kind(
 
     result = _invoke(runner, _suggestions_client(), "--no-refresh", "--kind", "bots")
     assert result.exit_code == 1
-    assert "same_person, bot, noisy_session" in result.stderr
+    assert "same_peer, bot, noisy_session" in " ".join(result.stderr.split())
 
 
-def test_a_label_accepts_same_person_only_unless_kind_says_otherwise(cfg, runner):
+def test_a_label_accepts_same_peer_only_unless_kind_says_otherwise(cfg, runner):
     accept = MagicMock(
         return_value=IngestSuggestionAccepted(suggestion=_bot_suggestion(), link=None)
     )
@@ -1989,7 +2139,7 @@ def test_a_label_accepts_same_person_only_unless_kind_says_otherwise(cfg, runner
     result = _invoke(runner, client, "accept", "rules:high", "--json")
 
     assert result.exit_code == 0, result.stderr
-    assert client.ingest_suggestions.call_args.kwargs["kind"] == "same_person"
+    assert client.ingest_suggestions.call_args.kwargs["kind"] == "same_peer"
 
     # With --kind bot, a bot already excluded by hand is left alone.
     client.ingest_suggestions = MagicMock(
@@ -2040,7 +2190,7 @@ def test_status_counts_open_suggestions_by_kind(cfg, runner, monkeypatch):
 
     assert result.exit_code == 0, result.stderr
     assert (
-        "Open suggestions: 2 same person (1 high) · 1 bot (1 high) · 2 noisy"
+        "Open suggestions: 2 same peer (1 high) · 1 bot (1 high) · 2 noisy"
         + " session (0 high)"
     ) in " ".join(result.stdout.split())
 
@@ -2133,7 +2283,7 @@ def _decision(**changes):
     data = {
         "id": "d1",
         "suggestion_id": "sg1",
-        "kind": "same_person",
+        "kind": "same_peer",
         "action": "applied",
         "actor": "organizer",
         "peer_id": "alex-1",
@@ -2167,10 +2317,10 @@ def test_decisions_list_the_log_for_a_person(cfg, runner):
     assert decisions.call_args.kwargs["peer"] is None
 
     # A listed person resolves by display name.
-    assert run("--person", "Jessica", "--json").exit_code == 0
+    assert run("--peer", "Jessica", "--json").exit_code == 0
     assert decisions.call_args.kwargs["peer"] == "jess-1"
     # A person merged away is no longer listed; their ID is taken as it is.
-    assert run("--person", "alexdev-1", "--json").exit_code == 0
+    assert run("--peer", "alexdev-1", "--json").exit_code == 0
     assert decisions.call_args.kwargs["peer"] == "alexdev-1"
 
 
@@ -2302,3 +2452,88 @@ def test_a_refused_release_says_why(cfg, runner):
     error = json.loads(result.stderr)["error"]
     assert error["code"] == "RELEASE_REFUSED"
     assert "Nothing is held" in error["message"]
+
+
+# --- what's left to review: held peers, already-linked suggestions -------------
+
+
+def _held_status_client() -> tuple[MagicMock, IngestPeer]:
+    held_since = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=25)
+    sam = IngestPeer(
+        peer_id="sam-9",
+        display_name="Sam",
+        accounts=[
+            IngestAccount(
+                source="slack", source_instance="T1", id="U9", display_name="Sam"
+            )
+        ],
+        messages=0,
+        held=3,
+        held_since=held_since,
+        modeled=True,
+    )
+    held = STATUS.model_copy(
+        update={
+            "records": IngestRecordCounts(deferred=0, pending=0, queued=10, held=3),
+            "peers_held": 1,
+            "held_tokens": 120,
+        }
+    )
+
+    def peers(**kwargs: Any):
+        return iter([sam] if kwargs.get("held") else PEOPLE)
+
+    client = _review_client(
+        ingest_status=MagicMock(return_value=held),
+        ingest_peers=MagicMock(side_effect=peers),
+    )
+    return client, sam
+
+
+def test_status_lists_the_held_peers_with_what_to_do(cfg, runner, monkeypatch):
+    monkeypatch.setattr("honcho_cli.output.is_tty", lambda: True)
+    client, _ = _held_status_client()
+
+    result = _status(runner, client)
+
+    assert result.exit_code == 0, result.stderr
+    out = " ".join(result.stdout.split())
+    assert "Held for review (1)" in out
+    assert "sam-9" in out
+    assert "slack Sam" in out
+    assert "held 25 min ago" in out
+    assert "honcho ingest release" in out
+    assert "honcho ingest link <peer> <held peer>" in out
+    assert "honcho ingest discard" in out
+    assert any(c.kwargs.get("held") for c in client.ingest_peers.call_args_list)
+
+
+def test_status_json_carries_the_held_peers(cfg, runner):
+    client, _ = _held_status_client()
+
+    result = _status(runner, client)
+
+    assert result.exit_code == 0, result.stderr
+    [held] = json.loads(result.stdout)["held_peers"]
+    assert (held["peer_id"], held["held"]) == ("sam-9", 3)
+
+
+def test_status_asks_for_held_peers_only_when_some_are_held(cfg, runner):
+    client = _review_client()
+
+    result = _status(runner, client)
+
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["held_peers"] == []
+    assert not any(c.kwargs.get("held") for c in client.ingest_peers.call_args_list)
+
+
+def test_suggestions_can_include_the_already_linked_ones(cfg, runner):
+    client = _suggestions_client()
+
+    result = _invoke(runner, client, "--no-refresh", "--include-linked", "--json")
+
+    assert result.exit_code == 0, result.stderr
+    assert client.ingest_suggestions.call_args.kwargs["include_linked"] is True
+    result = _invoke(runner, client, "--no-refresh", "--json")
+    assert client.ingest_suggestions.call_args.kwargs["include_linked"] is False

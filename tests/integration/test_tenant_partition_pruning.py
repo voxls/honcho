@@ -139,6 +139,8 @@ def _seed(url: str) -> dict[str, str]:
                         observed="p",
                         workspace_name="w",
                         session_name="s",
+                        # No citations: its source messages come from this batch.
+                        internal_metadata={"message_ids": [messages[0].id]},
                     )
                     db.add(source)
                     db.flush()
@@ -296,6 +298,15 @@ async def _child_observations(db: AsyncSession, source_id: str) -> list[Any]:
     return [d.content for d in (await db.execute(stmt)).scalars()]
 
 
+async def _conclusion_source_messages(db: AsyncSession, source_id: str) -> list[Any]:
+    resolved = await crud.get_conclusion_source_messages(
+        db, "w", observer="p", observed="p", conclusion_ids=[source_id]
+    )
+    # The seeded conclusion has no citations, so this also runs the batch lookup.
+    assert [len(r.message_ids) for r in resolved] == [1]
+    return [r.content for r in resolved]
+
+
 async def _semantic_message_search(db: AsyncSession, _source_id: str) -> list[Any]:
     rows = await _semantic_search_pgvector(db, "w", _VECTOR, limit=5)
     return sorted(m.content for m in rows)
@@ -361,9 +372,9 @@ async def _ingest_review(db: AsyncSession, _source_id: str) -> list[Any]:
     await ingest_crud.ingest_batch(db, "w", _ingest_batch(derive="later"))
     workspace = await ingest_status.require_auto_workspace(db, "w")
     status = await ingest_status.get_ingest_status(db, workspace)
-    people = (await db.execute(ingest_status.people_query("w"))).all()
+    people = (await db.execute(ingest_status.peers_query("w"))).all()
     sessions = (await db.execute(ingest_status.sessions_query("w"))).all()
-    return [status.records.deferred, status.people, len(people), len(sessions)]
+    return [status.records.deferred, status.peers, len(people), len(sessions)]
 
 
 async def _ingest_estimate(db: AsyncSession, _source_id: str) -> list[Any]:
@@ -427,10 +438,43 @@ async def _session_delete(db: AsyncSession, _source_id: str) -> list[Any]:
     return [deleted.messages_deleted, deleted.conclusions_deleted]
 
 
+async def _scope_removal_soft_delete(db: AsyncSession, _source_id: str) -> list[Any]:
+    removed = await crud.soft_delete_session_explicit_documents(db, "w", "p", "s")
+    return sorted((observed, len(ids)) for observed, ids in removed.items())
+
+
+async def _observer_collections_merge(db: AsyncSession, _source_id: str) -> list[Any]:
+    return [
+        await crud.merge_observer_collections_internal_metadata_value(
+            db, "w", "p", "dream_notes", {"entries": []}
+        )
+    ]
+
+
+async def _workspace_chat_overview(db: AsyncSession, _source_id: str) -> list[Any]:
+    # The workspace chat prefetch: stats, the most active peers, their cards.
+    stats = await crud.get_workspace_stats(db, "w")
+    peers = await crud.get_active_peers(db, "w", limit=5)
+    cards = [
+        await crud.get_peer_card(
+            db, workspace_name="w", observer=p.name, observed=p.name
+        )
+        for p in peers
+    ]
+    return [
+        stats.peer_count,
+        stats.session_count,
+        stats.message_count,
+        [p.name for p in peers],
+        cards,
+    ]
+
+
 _CASES: dict[str, _Case] = {
     "session messages read": _session_messages,
     "conclusions read with a source filter": _conclusions_by_source,
     "reasoning chain read": _child_observations,
+    "conclusion source messages read": _conclusion_source_messages,
     "message_embeddings search": _semantic_message_search,
     "message grep": _message_grep,
     "message full-text search": _message_fulltext_search,
@@ -441,9 +485,12 @@ _CASES: dict[str, _Case] = {
     "ingest estimate": _ingest_estimate,
     "ingest link and reset": _ingest_link_and_reset,
     "conclusion soft delete": _conclusion_delete,
+    "scope removal explicit soft delete": _scope_removal_soft_delete,
+    "observer collections metadata merge": _observer_collections_merge,
     "session delete": _session_delete,
     "conclusion graph read": _graph_read,
     "conclusion graph overview": _graph_overview,
+    "workspace chat overview": _workspace_chat_overview,
 }
 
 

@@ -116,7 +116,13 @@ fills `workspace_id` when the tool argument is omitted, and optional
 `HOST` defaults to `0.0.0.0`, `PORT` to `3000`. `GET /health` is unauthenticated.
 MCP is served at `/` and `/mcp`. Idle sessions expire after
 `MCP_SESSION_IDLE_MS` (default 30 minutes); `MCP_SESSION_MAX` (default 128)
-caps concurrent sessions.
+caps concurrent sessions, and `MCP_SESSION_MAX_PER_KEY` (default 32) caps them
+per bearer token. A key at its cap gives up its least recently used idle
+session for the new one (that client gets 404 and reinitializes), and gets 429
+only when every one of its sessions is busy. Before a session takes a slot, the host checks its token with
+`GET /v3/experimental` and answers 401 if Honcho refuses it. A self-hosted
+Honcho older than 3.8.0 has no such route, so there the check lets every token
+through.
 
 A platform start command is `bun src/http.ts` (or `bun run http` from `mcp/`).
 This repo does not ship a `vercel.json`; serverless replicas do not share the
@@ -180,6 +186,22 @@ Worker (`bun dev`, port 8787) or HTTP host (`bun run http`, port 3000):
 bunx mcp-remote http://localhost:8787 \
   --header "Authorization:Bearer <key>"
 ```
+
+### Conformance
+
+CI runs the official [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
+against both HTTP hosts. No Honcho key is needed: a stand-in Honcho answers the
+token check. Arguments after the host go to the suite.
+
+```bash
+bun run conformance worker    # the Worker, under wrangler dev
+bun run conformance http      # src/http.ts
+bun run conformance http --scenario tools-list
+```
+
+Failures for features this server does not have (prompts, resources, logging,
+and so on) are listed in `conformance/expected-failures/`. Remove an entry when
+its feature lands: the run fails on a listed failure that starts passing.
 
 ### Deploy
 

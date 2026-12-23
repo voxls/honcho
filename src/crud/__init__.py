@@ -4,6 +4,7 @@ from .collection import (
     get_or_create_collection,
     invalidate_collection_cache,
     merge_collection_internal_metadata_value,
+    merge_observer_collections_internal_metadata_value,
     record_explicit_documents,
     update_collection_internal_metadata,
 )
@@ -14,6 +15,7 @@ from .deriver import (
     get_queue_status,
 )
 from .document import (
+    ConclusionSourceMessages,
     CreateDocumentsResult,
     DocumentLevelSummary,
     create_documents,
@@ -24,13 +26,16 @@ from .document import (
     fetch_documents_by_ids,
     get_all_documents,
     get_child_observations,
+    get_conclusion_source_messages,
     get_documents_by_ids,
     get_documents_with_filters,
+    get_explicit_sessions,
     query_documents,
     query_documents_most_derived,
     query_documents_recent,
     query_explicit_documents_after,
     query_external_vector_document_ids,
+    soft_delete_session_explicit_documents,
     summarize_documents_by_level,
 )
 from .dream_history import (
@@ -142,20 +147,25 @@ __all__ = [
     "get_collection_internal_metadata_value",
     "invalidate_collection_cache",
     "merge_collection_internal_metadata_value",
+    "merge_observer_collections_internal_metadata_value",
+    "soft_delete_session_explicit_documents",
     # Deriver
     "cleanup_stale_work_units",
     "get_deriver_metrics",
     "get_deriver_status",
     "get_queue_status",
     # Document
+    "ConclusionSourceMessages",
     "CreateDocumentsResult",
     "create_documents",
     "create_observations",
     "fetch_documents_by_ids",
     "get_all_documents",
     "get_child_observations",
+    "get_conclusion_source_messages",
     "get_documents_by_ids",
     "get_documents_with_filters",
+    "get_explicit_sessions",
     "query_documents",
     "query_documents_most_derived",
     "query_documents_recent",
